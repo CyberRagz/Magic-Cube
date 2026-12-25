@@ -60,6 +60,12 @@
 #define VIBRATION_DEBOUNCE 200
 
 WiFiClient espClient;
+
+// Home Assistant's address on each network, so one upload covers the move.
+// The index of the one that last answered survives deep sleep.
+#define MQTT_SERVER_ALT "192.168.77.12"
+const char* const mqttServers[] = { MQTT_SERVER, MQTT_SERVER_ALT };
+RTC_DATA_ATTR uint8_t mqttServerIndex = 0;
 PubSubClient client(espClient);
 Adafruit_MPU6050 mpu;
 
@@ -116,7 +122,10 @@ void setup() {
     .idle_core_mask = 0,
     .trigger_panic = true
   };
-  esp_task_wdt_init(&wdtConfig);
+  // The Arduino core has already started the watchdog, so change its settings.
+  if (esp_task_wdt_reconfigure(&wdtConfig) == ESP_ERR_INVALID_STATE) {
+    esp_task_wdt_init(&wdtConfig);
+  }
   esp_task_wdt_add(NULL);
 
   bootCount++;
@@ -290,18 +299,7 @@ bool readMPU(sensors_event_t &a, sensors_event_t &g, sensors_event_t &temp) {
 void connectWiFi() {
   WiFi.mode(WIFI_STA);
 
-  // Static IP skips DHCP negotiation entirely, so every wake-from-deep-sleep
-  // reconnect is faster (and doesn't depend on the router handing back the
-  // same lease). Values come from secrets.h - keep STATIC_IP_ADDR outside
-  // your router's DHCP pool range to avoid address conflicts.
-  IPAddress staticIP(STATIC_IP_ADDR);
-  IPAddress gateway(STATIC_GATEWAY);
-  IPAddress subnet(STATIC_SUBNET);
-  IPAddress dns(STATIC_DNS);
-  if (!WiFi.config(staticIP, gateway, subnet, dns)) {
-    if (DEBUG) Serial.println("[WiFi] Static IP config failed, falling back to DHCP");
-  }
-
+  // Address comes from DHCP: Pi-hole holds a reservation for this board.
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
   if (DEBUG) {
@@ -330,15 +328,12 @@ void connectWiFi() {
 }
 
 void connectMQTT() {
-  client.setServer(MQTT_SERVER, MQTT_PORT);
-
-  if (DEBUG) {
-    Serial.printf("[MQTT] Connecting to %s:%d\n", MQTT_SERVER, MQTT_PORT);
-  }
-
   int attempts = 0;
-  while (!client.connected() && attempts < MQTT_RETRY_COUNT) {
-    if (DEBUG) Serial.printf("[MQTT] Attempt %d/%d...\n", attempts + 1, MQTT_RETRY_COUNT);
+  while (!client.connected() && attempts < MQTT_RETRY_COUNT * 2) {
+    esp_task_wdt_reset();  // an unreachable broker takes seconds to fail
+    const char* server = mqttServers[mqttServerIndex % 2];
+    client.setServer(server, MQTT_PORT);
+    if (DEBUG) Serial.printf("[MQTT] Attempt %d/%d to %s:%d\n", attempts + 1, MQTT_RETRY_COUNT * 2, server, MQTT_PORT);
 
     // Connect with username and password
     if (client.connect(MQTT_CLIENT_ID, MQTT_USER, MQTT_PASS)) {
@@ -362,6 +357,7 @@ void connectMQTT() {
       //  5: MQTT_CONNECT_UNAUTHORIZED
     }
 
+    mqttServerIndex = (mqttServerIndex + 1) % 2;  // try the other address next
     delay(MQTT_RETRY_DELAY);
     attempts++;
   }
